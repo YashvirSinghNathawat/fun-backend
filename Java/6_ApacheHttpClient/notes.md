@@ -4,19 +4,22 @@ Apache HttpClient is a Java library for sending HTTP requests to remote servers 
 
 ## Table of Contents
 
-- [[#Use Cases]]
-- [[#Main Components]]
-- [[#HttpEntity]]
-- [[#Timeouts]]
-- [[#Connection Management]]
-- [[#Connection Pooling]]
-- [[#Connection Eviction]]
-- [[#TLS/SSL Support]]
-- [[#Mutual TLS (mTLS)]]
-- [[#Authentication]]
-- [[#Proxy Support]]
-- [[#Retry Strategies]]
-- [[#Synchronous vs Asynchronous Execution]]
+- [Use Cases](#use-cases)
+- [Main Components](#main-components)
+- [HttpEntity](#httpentity)
+- [Timeouts](#timeouts)
+- [Connection Management](#connection-management)
+- [Connection Pooling](#connection-pooling)
+- [Connection Eviction](#connection-eviction)
+- [PoolingHttpClientConnectionManager Internals](#poolinghttpclientconnectionmanager-internals)
+- [TLS Socket Strategy and SSLContext](#tls-socket-strategy-and-sslcontext)
+- [TLS/SSL Support](#tlsssl-support)
+- [Mutual TLS (mTLS)](#mutual-tls-mtls)
+- [Authentication](#authentication)
+- [Proxy Support](#proxy-support)
+- [Retry Strategies](#retry-strategies)
+- [Synchronous vs Asynchronous Execution](#synchronous-vs-asynchronous-execution)
+- [Migration HC4 to HC5](#migration-hc4-to-hc5)
 
 ---
 
@@ -295,6 +298,78 @@ CloseableHttpClient httpClient = HttpClients.custom()
 
 ---
 
+## PoolingHttpClientConnectionManager Internals
+
+The connection manager is a bucket of open connections, organised by **route** (scheme + host + port).
+
+When a request arrives, it checks the bucket for that route:
+- **Connection available** → reuse it immediately (no handshake cost)
+- **Pool not full** → open a new connection
+- **Pool exhausted** → wait; fail with `ConnectionPoolTimeoutException` if `connectionRequestTimeout` is exceeded
+
+When the request finishes, the connection returns to the bucket — not closed.
+
+```
+PoolingHttpClientConnectionManager
+├── https://api.example.com:443   [leased: 2, available: 3]
+└── https://auth.example.com:443  [leased: 1, available: 1]
+                                         ▲
+                              maxConnTotal caps the grand total
+                              maxConnPerRoute caps per destination
+```
+
+`maxConnPerRoute` prevents one slow service from consuming the entire pool and starving other routes.
+
+---
+
+## TLS Socket Strategy and SSLContext
+
+**`SSLContext`** holds the credentials and trust rules — which CAs to trust (truststore), which certificate to present (keystore, for mTLS), and allowed TLS versions. It is built once and shared across the pool.
+
+**`TlsSocketStrategy`** (HC5) is the actor that uses those rules when opening each new socket — it performs the TLS handshake and hostname verification.
+
+```
+New HTTPS connection
+  → TlsSocketStrategy performs handshake using SSLContext
+  → encrypted socket handed to the connection manager
+```
+
+| Strategy | Usage | Connection manager |
+|---|---|---|
+| `ClientTlsStrategyBuilder` | Asynchronous (non-blocking) | `PoolingAsyncClientConnectionManagerBuilder` |
+| `DefaultClientTlsStrategy` | Synchronous (blocking/classic) | `PoolingHttpClientConnectionManagerBuilder` |
+
+```java
+// Synchronous (blocking)
+TlsSocketStrategy tlsStrategy = new DefaultClientTlsStrategy(sslContext);
+
+PoolingHttpClientConnectionManager cm =
+    PoolingHttpClientConnectionManagerBuilder.create()
+        .setTlsSocketStrategy(tlsStrategy)
+        .build();
+```
+
+```java
+// Asynchronous (non-blocking)
+TlsStrategy tlsStrategy = ClientTlsStrategyBuilder.create()
+    .setSslContext(sslContext)
+    .setTlsVersions(TLS.V_1_3, TLS.V_1_2)
+    .build();
+
+PoolingAsyncClientConnectionManager cm =
+    PoolingAsyncClientConnectionManagerBuilder.create()
+        .setTlsStrategy(tlsStrategy)
+        .build();
+```
+
+The strategy goes on the **connection manager**, not the client builder — it is invoked per-socket, before the connection enters the pool.
+
+> You only need to configure these when connecting to a private CA, doing mTLS, or pinning TLS versions. For public HTTPS, the JVM defaults work fine.
+
+> HC4 used `SSLConnectionSocketFactory`; HC5 replaced it with `TlsSocketStrategy`.
+
+---
+
 ## TLS/SSL Support
 
 When connecting to an `https://` endpoint, Apache HttpClient performs a TLS handshake before sending the request. By default it uses the JVM's default `SSLContext`, which trusts the standard CA certificates from the JVM truststore.
@@ -515,6 +590,143 @@ CloseableHttpClient httpClient = HttpClients.custom()
 - Respect `Retry-After` headers where applicable
 
 > **Idempotency:** An operation is idempotent when repeating it produces the same effect as doing it once. `PUT` is generally idempotent; `POST` that creates a resource may not be — retrying it could create duplicates if the first request succeeded but its response was lost.
+
+---
+
+## Migration HC4 to HC5
+
+HC5 is not a drop-in replacement. Package namespaces differ, so HC4 and HC5 can coexist on the same classpath.
+
+### Maven Coordinates
+
+| HC4 | HC5 |
+|-----|-----|
+| `org.apache.httpcomponents:httpclient` | `org.apache.httpcomponents.client5:httpclient5` |
+| `org.apache.httpcomponents:httpcore` | `org.apache.httpcomponents.core5:httpcore5` |
+
+Packages: `org.apache.http.*` → `org.apache.hc.core5.*` / `org.apache.hc.client5.*`
+
+### Key API Changes
+
+**Response status** — `StatusLine` is removed:
+```java
+// HC4
+response.getStatusLine().getStatusCode()
+
+// HC5
+response.getCode()
+```
+
+**Timeouts** — raw `int` milliseconds → typed `Timeout` / `TimeValue`:
+```java
+// HC4
+RequestConfig.custom()
+    .setConnectTimeout(30000)
+    .setSocketTimeout(30000)
+    .build()
+
+// HC5
+RequestConfig.custom()
+    .setConnectTimeout(Timeout.ofMilliseconds(30000))
+    .setResponseTimeout(Timeout.ofMilliseconds(30000))  // renamed from setSocketTimeout
+    .build()
+```
+
+**ByteArrayEntity** — package moved:
+```java
+// HC4
+import org.apache.http.entity.ByteArrayEntity;
+import org.apache.http.entity.ContentType;
+
+// HC5
+import org.apache.hc.core5.http.io.entity.ByteArrayEntity;
+import org.apache.hc.core5.http.ContentType;
+
+// Constructor signature unchanged
+byte[] data = "Hello".getBytes();
+ByteArrayEntity entity = new ByteArrayEntity(data, ContentType.APPLICATION_JSON);
+```
+
+**Connection manager** — constructor replaced by builder:
+```java
+// HC4
+PoolingHttpClientConnectionManager cm = new PoolingHttpClientConnectionManager(
+    registry, null, null, null, 10, TimeUnit.MINUTES);
+
+// HC5
+PoolingHttpClientConnectionManager cm = PoolingHttpClientConnectionManagerBuilder.create()
+    .setSSLSocketFactory(new SSLConnectionSocketFactory(sslContext, NoopHostnameVerifier.INSTANCE))
+    .setConnectionTimeToLive(TimeValue.ofMinutes(10))
+    .build();
+```
+
+**TLS** — HC5 uses `DefaultClientTlsStrategy` for the blocking client; SSL must go on the connection manager, not the client builder:
+```java
+// HC4 — directly on client builder
+HttpClients.custom().setSSLContext(sslContext).build();
+
+// HC5 — must go through connection manager
+PoolingHttpClientConnectionManager cm = PoolingHttpClientConnectionManagerBuilder.create()
+    .setTlsSocketStrategy(new DefaultClientTlsStrategy(sslContext))
+    .build();
+HttpClients.custom().setConnectionManager(cm).build();
+```
+
+> `ClientTlsStrategyBuilder` is for the async client (`PoolingAsyncClientConnectionManagerBuilder`). For the blocking client use `DefaultClientTlsStrategy`.
+
+**Connection pool eviction** — method renames:
+```java
+// HC4
+cm.closeExpiredConnections();
+cm.closeIdleConnections(30, TimeUnit.SECONDS);
+
+// HC5
+cm.closeExpired();
+cm.closeIdle(TimeValue.ofSeconds(30));
+```
+
+**Response handling** — `releaseConnection()` removed; use try-with-resources:
+```java
+// HC4
+try {
+    response = client.execute(request);
+    // use response
+} finally {
+    request.releaseConnection();
+}
+
+// HC5
+try (CloseableHttpResponse response = client.execute(request)) {
+    // use response
+}
+```
+
+**Custom `HttpClient`** — interface replaced by abstract class:
+```java
+// HC4 — implement HttpClient (4 execute overloads required)
+
+// HC5 — extend CloseableHttpClient (1 method required)
+public class MyClient extends CloseableHttpClient {
+    protected CloseableHttpResponse doExecute(HttpHost target, ClassicHttpRequest request, HttpContext context) throws IOException { ... }
+}
+```
+
+### Other Renames
+
+| HC4 | HC5 |
+|-----|-----|
+| `setSocketTimeout(int)` | `setResponseTimeout(Timeout)` |
+| `HttpRequestBase` | `HttpUriRequestBase` |
+| `setRetryHandler` | `setRetryStrategy` |
+| `cm.closeExpiredConnections()` | `cm.closeExpired()` |
+| `cm.closeIdleConnections(n, unit)` | `cm.closeIdle(TimeValue)` |
+| `org.apache.http.message.BasicHeader` | `org.apache.hc.core5.http.message.BasicHeader` |
+| `org.apache.http.MethodNotSupportedException` | `org.apache.hc.core5.http.MethodNotSupportedException` |
+| `HttpMessage.getAllHeaders()` | `MessageHeaders.getHeaders()` |
+| `URIUtils.normalizeSyntax` | `URIBuilder.optimize()` |
+| `setDefaultSocketConfig` on `HttpClients` | set on `PoolingHttpClientConnectionManagerBuilder` |
+
+> `HttpGet`, `HttpPost`, `HttpPut`, `HttpPatch`, `HttpDelete` keep the same names but move to `org.apache.hc.client5.http.classic.methods.*`. Custom `HttpPatch` subclasses are no longer needed — HC5 ships it built-in.
 
 ---
 
